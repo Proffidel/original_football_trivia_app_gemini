@@ -30,6 +30,14 @@ class GameProvider with ChangeNotifier {
   bool _hasFiftyFifty = true; // Example power-up
   List<String> _revealedOptions = []; // For 50/50 power-up
 
+  // New: Pause/Resume state
+  bool _isPaused = false;
+
+  // New: State for answer highlighting
+  String? _selectedAnswerForHighlight;
+  bool _isShowingFeedback = false;
+
+
   List<Question> get questions => _questions;
   int get currentQuestionIndex => _currentQuestionIndex;
   int get score => _score;
@@ -43,6 +51,10 @@ class GameProvider with ChangeNotifier {
   List<String> get availableCategories => _availableCategories;
   bool get hasFiftyFifty => _hasFiftyFifty;
   List<String> get revealedOptions => _revealedOptions;
+  bool get isPaused => _isPaused; // New getter for pause state
+  String? get selectedAnswerForHighlight => _selectedAnswerForHighlight;
+  bool get isShowingFeedback => _isShowingFeedback;
+
 
   GameProvider() {
     _loadAvailableCategories();
@@ -68,9 +80,13 @@ class GameProvider with ChangeNotifier {
   Future<void> initializeSinglePlayerGame() async {
     _revealedOptions = []; // Reset power-up state
     _hasFiftyFifty = true; // Reset power-up for new game
+    _isPaused = false; // Ensure game is not paused on start
+    _selectedAnswerForHighlight = null; // Reset highlighting state
+    _isShowingFeedback = false; // Reset highlighting state
+
 
     _questions = await _firestoreService.fetchRandomQuestions(
-      10, // Fetch 10 questions for a round
+      15, // Fetch 15 questions for a round (example)
       category: _selectedCategory == 'All' ? null : _selectedCategory,
     );
     _currentQuestionIndex = 0;
@@ -132,8 +148,8 @@ class GameProvider with ChangeNotifier {
       return;
     }
     // Only the host populates questions and starts the game
-    if (currentUserId == _currentGameRoom?.players[0]) {
-      _questions = await _firestoreService.fetchRandomQuestions(10);
+    if (currentUserId == _currentGameRoom?.hostId) { // Check if current user is host
+      _questions = await _firestoreService.fetchRandomQuestions(15); // Fetch 15 for multiplayer
       await _firestoreService.startGameRoom(_multiplayerRoomId!, _questions);
       _showSnackBar(context, 'Game started!');
     } else {
@@ -156,8 +172,8 @@ class GameProvider with ChangeNotifier {
         _questions =
             room.questions; // Update questions if they were just set by host
 
-        if (room.state == 'playing' && _questionTimer == null) {
-          _startQuestionTimer(); // Start timer if game is playing
+        if (room.state == 'playing' && _questionTimer == null && !_isPaused) {
+          _startQuestionTimer(); // Start timer if game is playing and not paused
           _showSnackBar(context, 'Multiplayer game is now playing!');
         } else if (room.state == 'finished' && _questionTimer != null) {
           _stopTimer();
@@ -192,9 +208,13 @@ class GameProvider with ChangeNotifier {
   }
 
   void _startQuestionTimer() {
+    if (_isPaused) return; // Do not start timer if paused
     _stopTimer(); // Ensure any previous timer is stopped
     _timeRemaining = 15;
     _revealedOptions = []; // Reset revealed options for new question
+    _selectedAnswerForHighlight = null; // Reset highlighting state
+    _isShowingFeedback = false; // Reset highlighting state
+
     _questionTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
       if (_timeRemaining > 0) {
         _timeRemaining--;
@@ -211,12 +231,42 @@ class GameProvider with ChangeNotifier {
     _questionTimer = null;
   }
 
-  void answerQuestion(String selectedAnswer) {
-    if (_questions.isEmpty || _currentQuestionIndex >= _questions.length) {
-      return;
+  // New: Pause the game timer
+  void pauseGame() {
+    if (_questionTimer != null && _questionTimer!.isActive) {
+      _stopTimer();
+      _isPaused = true;
+      notifyListeners();
+      debugPrint('Game paused.');
+    }
+  }
+
+  // New: Resume the game timer
+  void resumeGame() {
+    if (_isPaused) {
+      _isPaused = false;
+      _startQuestionTimer(); // Restart the timer
+      notifyListeners();
+      debugPrint('Game resumed.');
+    }
+  }
+
+
+  Future<void> answerQuestion(String selectedAnswer) async { // Make it async
+    if (_questions.isEmpty || _currentQuestionIndex >= _questions.length || _isPaused || _isShowingFeedback) {
+      return; // Cannot answer if game is paused or feedback is showing
     }
 
+    _stopTimer(); // Stop timer immediately after answer for feedback
     _playBeepSound(); // Play sound on answer
+
+    _selectedAnswerForHighlight = selectedAnswer;
+    _isShowingFeedback = true;
+    notifyListeners(); // Notify listeners to show highlighting
+
+    // Wait for a short duration to display the feedback
+    await Future.delayed(const Duration(seconds: 1)); // 1-second delay
+
     final currentQuestion = _questions[_currentQuestionIndex];
     if (selectedAnswer == currentQuestion.correctAnswer) {
       _score += 10; // Award points for correct answer
@@ -234,20 +284,29 @@ class GameProvider with ChangeNotifier {
 
   void _moveToNextQuestion() {
     _stopTimer();
+    _revealedOptions = []; // Reset 50/50 options for new question
+    _selectedAnswerForHighlight = null; // Reset highlighting state
+    _isShowingFeedback = false; // Reset highlighting state
+
+
     if (_currentQuestionIndex < _questions.length - 1) {
       _currentQuestionIndex++;
-      _timeRemaining = 15; // Reset timer for next question
-      _startQuestionTimer();
+      // Reset timer for next question, but only start if not paused
+      if (!_isPaused) {
+        _timeRemaining = 15;
+        _startQuestionTimer();
+      }
       // If multiplayer, only the host should advance the question index in Firestore
       if (_multiplayerRoomId != null &&
-          currentUserId == _currentGameRoom?.players[0]) {
+          currentUserId == _currentGameRoom?.hostId) { // Check host ID
         _firestoreService.updateGameRoomState(
           roomId: _multiplayerRoomId!,
           currentQuestionIndex: _currentQuestionIndex,
         );
       }
     } else {
-      // Game over
+      // Game over - increment index past the last question to trigger navigation in UI
+      _currentQuestionIndex++; // THIS IS THE KEY CHANGE
       _stopTimer();
       _saveScore(); // Save score for single-player or multiplayer (final score)
       if (_multiplayerRoomId != null) {
@@ -278,12 +337,6 @@ class GameProvider with ChangeNotifier {
   // Play a short beeping sound
   Future<void> _playBeepSound() async {
     if (_soundEnabled) {
-      // To add a sound asset:
-      // 1. Create an 'assets/sounds' folder in your project root.
-      // 2. Add a short .wav or .mp3 file (e.g., beep.mp3).
-      // 3. Update pubspec.yaml under 'flutter: assets:'
-      //    assets:
-      //      - assets/sounds/beep.mp3
       try {
         await _audioPlayer.play(AssetSource('sounds/beep.mp3'));
       } catch (e) {
@@ -305,6 +358,9 @@ class GameProvider with ChangeNotifier {
     _roomSubscription?.cancel();
     _revealedOptions = [];
     _hasFiftyFifty = true; // Reset power-up
+    _isPaused = false; // Ensure pause state is reset
+    _selectedAnswerForHighlight = null; // Reset highlighting state
+    _isShowingFeedback = false; // Reset highlighting state
     notifyListeners();
   }
 
@@ -347,7 +403,8 @@ class GameProvider with ChangeNotifier {
   void useFiftyFiftyPowerUp(BuildContext context) {
     if (_hasFiftyFifty &&
         _questions.isNotEmpty &&
-        _currentQuestionIndex < _questions.length) {
+        _currentQuestionIndex < _questions.length &&
+        !_isPaused && !_isShowingFeedback) { // Cannot use if paused or showing feedback
       final currentQuestion = _questions[_currentQuestionIndex];
       final List<String> incorrectOptions = currentQuestion.options
           .where((option) => option != currentQuestion.correctAnswer)
@@ -369,14 +426,16 @@ class GameProvider with ChangeNotifier {
     } else if (!_hasFiftyFifty) {
       _showSnackBar(context, 'You have already used your 50/50 power-up.',
           isError: true);
+    } else if (_isPaused) {
+      _showSnackBar(context, 'Cannot use power-up while game is paused.', isError: true);
+    } else if (_isShowingFeedback) {
+      _showSnackBar(context, 'Cannot use power-up while showing answer feedback.', isError: true);
     }
   }
 
   // Helper to show SnackBar messages
   void _showSnackBar(BuildContext context, String message,
       {bool isError = false}) {
-    // Requires a BuildContext to show a SnackBar.
-    // This method is called from inside the provider, so it needs to receive context.
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(message),

@@ -5,6 +5,7 @@ import 'question.dart';
 class GameRoom {
   final String id;
   final List<String> players;
+  final String hostId; // This is the host's User ID
   final Map<String, String> playerDisplayNames; // Added player display names
   final int currentQuestionIndex;
   final Map<String, int> scores; // {userId: score}
@@ -16,6 +17,7 @@ class GameRoom {
   GameRoom({
     required this.id,
     required this.players,
+    required this.hostId, // Make sure hostId is required in the constructor
     required this.playerDisplayNames,
     required this.currentQuestionIndex,
     required this.scores,
@@ -29,6 +31,7 @@ class GameRoom {
     Map<String, dynamic> data = doc.data() as Map<String, dynamic>;
     return GameRoom(
       id: doc.id,
+       hostId: data['hostId'] ?? '', // Default to empty string if hostId is missing
       players: List<String>.from(data['players'] ?? []),
       playerDisplayNames: Map<String, String>.from(
           data['playerDisplayNames'] ?? {}), // Retrieve display names
